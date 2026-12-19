@@ -231,8 +231,9 @@ python3 ytarchive.py quality "My Playlist" --quality 720
 ```
 
 New settings apply to everything **not yet downloaded**, including future
-uploads. Add `--redownload` to also replace what you already have (this deletes
-the existing files first, then fetches them again at the new setting).
+uploads. Add `--redownload`, or use **Re-download** in Sources, to queue existing
+copies for replacement. The app keeps each existing video and its sidecars until
+the replacement is saved and recorded. Leave enough free space for both copies.
 
 | `--quality` | |
 | --- | --- |
@@ -320,8 +321,9 @@ playlist: Road Trips — queued 59 of 95 video(s) (36 already on disk)
 ```
 
 It also means you can copy an archive folder to another machine and have a fresh
-install recognise it immediately. Only entries whose file is genuinely still
-there are adopted — delete a video and it downloads again.
+install recognise it immediately. Only nonempty files are adopted. Use `scan` to
+find moved files and report missing or empty ones, then `retry <video-id>` if
+you want to fetch a missing copy again.
 
 If you lose `state.db` entirely, or have videos downloaded by hand:
 
@@ -329,7 +331,8 @@ If you lose `state.db` entirely, or have videos downloaded by hand:
 python3 ytarchive.py scan
 ```
 
-That rebuilds everything from the filenames and writes fresh manifests.
+That registers matching files in the local library and refreshes manifests for
+sources already in the database.
 
 ---
 
@@ -342,14 +345,14 @@ Prefix with `python3` on macOS, `py` on Windows.
 | `ui` | Web interface. `--port`, `--host`, `--interval` |
 | `add <url…>` | Track a playlist or channel (own folder each), or download a single video (main folder) |
 | `import <csv>` | Bulk-import a Takeout export |
-| `list` | Tracked sources and their settings |
+| `list` | Tracked sources, settings, and last successful checks or check errors |
 | `quality <source>` | Change quality/format. `--redownload` to replace existing files |
 | `remove <source>` | Stop tracking. `--purge-state` also forgets its history |
 | `pause` / `resume <source>` | Stop or restart checking a source |
 | `run` | Check now. `--dry-run`, `--limit N`, `--deep` |
 | `stop` | Halt the run in progress |
-| `scan` | Adopt videos already on disk |
-| `status` | Statistics. `--failures` lists errors |
+| `scan` | Adopt or relocate videos on disk and report missing files |
+| `status` | Statistics. `--failures` lists failed and missing videos |
 | `update-ytdlp` | Update yt-dlp now |
 | `retry [ids…]` | Requeue failures. `--include-dead` for unavailable ones |
 | `schedule install\|uninstall\|status` | The recurring check |
@@ -434,8 +437,8 @@ Also apply the [go easy](#going-easy-on-youtube) settings, or it will happen aga
 Handled automatically. YouTube blocks its internal player clients
 unpredictably and per-video, so each download tries `player_client`, then walks
 `player_client_fallbacks` until one works. If a client offers less than the
-quality you asked for, the others are checked before it is accepted — so a
-blocked client can't quietly hand you 360p.
+quality you asked for, the app keeps the copy and checks for a better one
+during scheduled runs.
 
 If everything fails, update yt-dlp, then `python3 ytarchive.py retry`.
 

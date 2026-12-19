@@ -5,6 +5,12 @@ shows in `ytarchive.py status`, `ytarchive.py --version`, and next to the title
 in the web interface. Docker images are tagged with it too, e.g.
 `ghcr.io/gvrxx/youtube-archiver:1.1.4`.
 
+## 1.1.5 (unreleased)
+
+- Keep archived files and sidecars until a manual replacement or automatic quality upgrade is saved and recorded.
+- Report missing media explicitly and repair paths for videos rediscovered by `scan`.
+- Show failed source checks and the last successful check in the web interface and `list`.
+
 ## 1.1.4 (2026-11-21)
 
 - Dark red colours in the web interface, matching the new red app icon.

@@ -12,7 +12,7 @@ Stdlib only. Requires the `yt-dlp` and `ffmpeg` binaries on PATH.
 from __future__ import annotations
 
 # Bump with every change worth noting, and add a matching CHANGELOG.md entry.
-__version__ = "1.1.4"
+__version__ = "1.1.5"
 
 import argparse
 import csv
@@ -24,11 +24,13 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
@@ -63,8 +65,11 @@ YT = "{http://www.youtube.com/xml/schemas/2015}"
 CHANNEL_ID_RE = re.compile(r"UC[A-Za-z0-9_-]{22}")
 PLAYLIST_ID_RE = re.compile(r"(?:PL|OLAK5uy_|RDCLAK5uy_|UU|FL|LL|SP)[A-Za-z0-9_-]{10,}")
 FILENAME_ID_RE = re.compile(r"\[([A-Za-z0-9_-]{11})\]")
-MEDIA_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".flac", ".flv")
+MEDIA_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".flac", ".flv",
+              ".aac", ".mka", ".ogg", ".wav")
+STAGING_PREFIX = ".ytarchive-stage-"
 THUMB_EXTS = (".webp", ".jpg", ".jpeg", ".png")
+SIDECAR_EXTS = THUMB_EXTS + (".json", ".json3", ".vtt", ".srt", ".ass", ".ttml", ".srv1", ".srv2", ".srv3")
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -461,8 +466,10 @@ def post_migrate(conn) -> None:
     ensure_column(conn, "videos", "height", "INTEGER")
     ensure_column(conn, "videos", "needs_upgrade", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, "videos", "upgrade_checked", "TEXT")
+    ensure_column(conn, "videos", "replace_pending", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, "sources", "limit_n", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, "sources", "folder", "TEXT")
+    ensure_column(conn, "sources", "check_error", "TEXT")
     conn.commit()
     if "channels" not in table_names(conn):
         return
@@ -628,6 +635,8 @@ def channel_title_from_feed(cid: str) -> "str | None":
 def fetch_channel_feed(cid: str) -> "tuple[str | None, list[dict]]":
     """Cheap check for a channel's latest ~15 uploads via its public RSS feed."""
     root = ET.fromstring(http_get(CHANNEL_FEED.format(cid), timeout=30))
+    if root.tag != f"{ATOM}feed":
+        raise ValueError("unexpected channel feed response")
     node = root.find(f"{ATOM}title")
     title = node.text if node is not None else None
 
@@ -646,6 +655,12 @@ def fetch_channel_feed(cid: str) -> "tuple[str | None, list[dict]]":
     return title, entries
 
 
+class SourceCheckError(ValueError):
+    def __init__(self, message: str, entries=()):
+        super().__init__(message)
+        self.entries = entries
+
+
 def enumerate_source(cfg: dict, kind: str, sid: str,
                      limit: int = 0) -> "tuple[str | None, list[dict]]":
     """Full listing of a source via yt-dlp. Returns (title, entries) oldest-last.
@@ -655,7 +670,7 @@ def enumerate_source(cfg: dict, kind: str, sid: str,
     """
     exe = shutil.which(cfg["yt_dlp_path"])
     if not exe:
-        die("yt-dlp not found on PATH")
+        raise SourceCheckError("yt-dlp not found on PATH")
     cmd = [exe, "--flat-playlist", "--ignore-errors", "--no-warnings",
            "--print", "%(id)s\t%(title)s\t%(playlist_title,channel)s"]
     if limit:
@@ -665,11 +680,10 @@ def enumerate_source(cfg: dict, kind: str, sid: str,
     cmd.append(source_url(kind, sid))
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=1800,
                               **plat.no_window_kwargs())
-    except subprocess.TimeoutExpired:
-        log(f"  timed out listing {sid}", err=True)
-        return None, []
+    except subprocess.TimeoutExpired as exc:
+        raise SourceCheckError(f"timed out listing {sid}") from exc
 
     title, entries = None, []
     for line in proc.stdout.splitlines():
@@ -683,6 +697,9 @@ def enumerate_source(cfg: dict, kind: str, sid: str,
             # yt-dlp names a channel's uploads tab "<channel> - Videos".
             title = re.sub(r"\s*[-–]\s*Videos$", "", parts[2].strip())
         entries.append({"id": vid, "title": parts[1].strip(), "published": ""})
+    if proc.returncode or any(line.startswith("ERROR:") for line in proc.stderr.splitlines()):
+        raise SourceCheckError(last_error_line(proc.stderr) or f"yt-dlp exited {proc.returncode}",
+                               entries)
     return title, entries
 
 
@@ -725,13 +742,24 @@ def add_source(cfg: dict, conn, target: str, quality: str, container: str,
     sid, kind = info["id"], info["kind"]
 
     existing = conn.execute("SELECT id FROM sources WHERE id=?", (sid,)).fetchone()
+    title, entries, check_error = None, [], None
+    if not existing:
+        try:
+            title, entries = enumerate_source(cfg, kind, sid, limit)
+        except SourceCheckError as exc:
+            if only_new:
+                raise
+            entries, check_error = exc.entries, str(exc)
+    title = title or info["title"]
+    folder = safe_folder(title)
+    checked = None if existing or check_error else now()
     conn.execute(
         "INSERT INTO sources (id, kind, title, url, added_at, enabled, quality, "
-        "container, limit_n, folder) VALUES (?,?,?,?,?,1,?,?,?,?) "
+        "container, limit_n, folder, last_check, last_deep_scan, check_error) "
+        "VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?) "
         "ON CONFLICT(id) DO UPDATE SET title=excluded.title, enabled=1, "
         "quality=excluded.quality, container=excluded.container",
-        (sid, kind, info["title"], info["url"], now(), quality, container,
-         limit, safe_folder(info["title"])),
+        (sid, kind, title, info["url"], now(), quality, container, limit, folder, checked, checked, check_error),
     )
     conn.commit()
 
@@ -740,19 +768,9 @@ def add_source(cfg: dict, conn, target: str, quality: str, container: str,
                     message=f"already tracked - settings updated to "
                             f"{QUALITY_LABELS.get(quality, quality)} / {container}")
 
-    title, entries = enumerate_source(cfg, kind, sid, limit)
-    if title:
-        # Name the folder from the real title now that it is known, so videos
-        # land somewhere recognisable rather than under a bare ID.
-        conn.execute("UPDATE sources SET title=?, folder=? WHERE id=?",
-                     (title, safe_folder(title), sid))
-    conn.execute("UPDATE sources SET last_deep_scan=? WHERE id=?", (now(), sid))
-    conn.commit()
-
     # Adopt anything the folder says is already downloaded, before queueing.
     # This is what makes removing and re-adding a source cheap, and what lets an
     # archive folder moved from another machine be recognised on sight.
-    folder = safe_folder(title or info["title"])
     adopted = adopt_existing(conn, cfg, sid, folder,
                              {e["id"]: e["title"] for e in entries})
 
@@ -764,7 +782,9 @@ def add_source(cfg: dict, conn, target: str, quality: str, container: str,
         queued = record_videos(conn, sid, entries, "pending")
 
     note = f" ({adopted} already on disk)" if adopted else ""
-    return dict(info, title=title or info["title"], added=True, queued=queued,
+    if check_error:
+        note += f"; source check incomplete: {check_error}"
+    return dict(info, title=title, added=True, queued=queued,
                 total=len(entries), adopted=adopted,
                 message=f"queued {queued} of {len(entries)} video(s){note}")
 
@@ -787,6 +807,9 @@ def add_single_video(cfg: dict, conn, info: dict, quality: str,
     base = dict(info, title=title, kind="video", total=1, adopted=0)
     if known:
         where = known["title"] or "another source"
+        if known["status"] == "missing":
+            return dict(base, added=False, queued=0,
+                        message=f"archive copy missing ({where}); scan or retry this video")
         return dict(base, added=False, queued=0,
                     message=f"already archived ({where})" if known["status"] == "done"
                     else f"already queued ({where})")
@@ -854,6 +877,10 @@ def cmd_list(args) -> None:
         mark = "" if r["enabled"] else "  (paused)"
         print(f"{(r['title'] or '')[:36]:<38} {r['kind']:<9} {r['quality']:<9} "
               f"{r['container']:<9} {r['done']:>5} {r['pending']:>5}{mark}")
+        if r["kind"] != "videos":
+            print(f"  Last successful check: {r['last_check'] or 'never'}")
+            if r["check_error"]:
+                print(f"  Latest check failed: {r['check_error']}")
 
 
 def cmd_remove(args) -> None:
@@ -895,46 +922,37 @@ def cmd_quality(args) -> None:
         die(f"not tracked: {args.target}")
     quality = args.quality or row["quality"]
     container = args.container or row["container"]
-    conn.execute("UPDATE sources SET quality=?, container=? WHERE id=?",
-                 (quality, container, row["id"]))
-    conn.commit()
+    try:
+        queued = update_source_settings(conn, row["id"], quality, container, row["enabled"],
+                                        redownload=args.redownload)
+    except RuntimeError as exc:
+        die(str(exc))
     log(f"{row['title']}: now {QUALITY_LABELS.get(quality, quality)} / {container}")
     if args.redownload:
-        queued, removed, freed = requeue_source(conn, row["id"])
-        log(f"  deleted {removed} existing file(s), freeing {human(freed)}")
-        log(f"  requeued {queued} video(s) for re-download at the new setting")
+        log(f"  requeued {queued} video(s); keeping existing files until replaced")
 
 
-def requeue_source(conn, source_id: str) -> "tuple[int, int, int]":
-    """Re-download everything in a source at its current settings.
-
-    The existing files have to go first. A quality change usually keeps the same
-    container, so the new download would land on the identical filename - and
-    yt-dlp, told never to overwrite, would find it already there and report
-    success without fetching anything.
-
-    Returns (requeued, files_removed, bytes_freed).
-    """
-    rows = conn.execute(
-        "SELECT id, filepath, filesize FROM videos WHERE source_id=?",
-        (source_id,)).fetchall()
-
-    removed = freed = 0
-    for r in rows:
-        if not r["filepath"]:
-            continue
-        if Path(r["filepath"]).exists():
-            freed += r["filesize"] or 0
-            removed += 1
-        discard_file(r["filepath"])
-
-    queued = conn.execute(
-        "UPDATE videos SET status='pending', attempts=0, last_error=NULL, "
-        "filepath=NULL, filesize=NULL, downloaded_at=NULL WHERE source_id=?",
-        (source_id,)).rowcount
-    conn.commit()
-    archive_remove([r["id"] for r in rows])
-    return queued, removed, freed
+def update_source_settings(conn, source_id: str, quality: str, container: str,
+                           enabled: int, *, redownload: bool = False) -> int:
+    lock = acquire_lock() if redownload else None
+    if redownload and lock is None:
+        raise RuntimeError("Wait for the current archive run or scan to finish before requeuing.")
+    try:
+        with conn:
+            conn.execute("UPDATE sources SET quality=?, container=?, enabled=? WHERE id=?",
+                         (quality, container, enabled, source_id))
+            if not redownload:
+                return 0
+            rows = conn.execute("SELECT id FROM videos WHERE source_id=? AND status!='done'",
+                                (source_id,)).fetchall()
+            archive_remove([r["id"] for r in rows])
+            return conn.execute(
+                "UPDATE videos SET replace_pending=(status='done'), "
+                "status=CASE WHEN status='done' THEN 'done' ELSE 'pending' END, "
+                "attempts=0, last_error=NULL WHERE source_id=?", (source_id,)).rowcount
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 # --------------------------------------------------------------------------
@@ -978,12 +996,19 @@ def video_id_from_name(name: str) -> "str | None":
     return found[-1] if found else None
 
 
+def media_size(path: Path) -> int:
+    try:
+        return path.stat().st_size if path.is_file() else 0
+    except OSError:
+        return 0
+
+
 def media_by_id(folder: Path) -> "dict[str, Path]":
     """Media files in a folder, keyed by the video ID in their name."""
     out = {}
     try:
         for path in folder.iterdir():
-            if path.is_file() and path.suffix.lower() in MEDIA_EXTS:
+            if path.suffix.lower() in MEDIA_EXTS and media_size(path):
                 vid = video_id_from_name(path.name)
                 if vid:
                     out[vid] = path
@@ -1009,7 +1034,7 @@ def read_manifest(path: "Path | None") -> dict:
 
 
 def manifest_record(cfg: dict, folder: str, source: dict, video_id: str,
-                    title: str, result: dict) -> None:
+                    title: str, result: dict) -> bool:
     """Note a downloaded video in the manifest kept alongside the videos.
 
     This travels with the folder, so re-adding a removed playlist - or moving
@@ -1018,12 +1043,15 @@ def manifest_record(cfg: dict, folder: str, source: dict, video_id: str,
     """
     path = manifest_path(cfg, folder)
     if not path:
-        return
+        return False
     data = read_manifest(path)
-    data.setdefault("source", {})
-    data["source"].update({k: source.get(k) for k in ("id", "kind", "title", "url")})
-    data["updated"] = now()
+    source_info = data.setdefault("source", {})
     videos = data.setdefault("videos", {})
+    if not isinstance(source_info, dict) or not isinstance(videos, dict):
+        log(f"  could not update {MANIFEST_NAME}: invalid manifest entries", err=True)
+        return False
+    source_info.update({k: source.get(k) for k in ("id", "kind", "title", "url")})
+    data["updated"] = now()
     filepath = result.get("filepath") or ""
     videos[video_id] = {
         "title": title,
@@ -1037,8 +1065,10 @@ def manifest_record(cfg: dict, folder: str, source: dict, video_id: str,
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp.replace(path)
+        return True
     except OSError as exc:
         log(f"  could not update {MANIFEST_NAME}: {exc}", err=True)
+        return False
 
 
 def adopt_existing(conn, cfg: dict, source_id: str, folder: str,
@@ -1067,15 +1097,14 @@ def adopt_existing(conn, cfg: dict, source_id: str, folder: str,
         if target is None:
             continue
         meta = manifest.get(vid) or {}
-        try:
-            size = target.stat().st_size
-        except OSError:
-            size = 0
+        size = media_size(target)
+        if not size:
+            continue
         conn.execute(
             "INSERT INTO videos (id, source_id, title, status, first_seen, "
             "filepath, filesize, downloaded_at) VALUES (?,?,?,'done',?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET status='done', filepath=excluded.filepath, "
-            "filesize=excluded.filesize, source_id=excluded.source_id",
+            "filesize=excluded.filesize, source_id=excluded.source_id, last_error=NULL",
             (vid, source_id, meta.get("title") or listed.get(vid) or vid, now(),
              str(target), size, meta.get("downloaded_at") or now()))
         ids.append(vid)
@@ -1107,9 +1136,9 @@ def archive_add(video_ids) -> int:
 
 
 def archive_remove(video_ids) -> int:
-    if not ARCHIVE_PATH.exists():
-        return 0
     drop = set(video_ids)
+    if not drop or not ARCHIVE_PATH.exists():
+        return 0
     kept, removed = [], 0
     for line in ARCHIVE_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
         parts = line.split()
@@ -1306,7 +1335,7 @@ def build_ytdlp_cmd(cfg: dict, video_id: str, printfile: Path, quality: str,
     cmd = [
         exe, "--no-playlist", "--no-overwrites", "--continue", "--newline",
         "--no-warnings", "--ignore-config",
-        "--retries", "5", "--fragment-retries", "10",
+        "--retries", "5", "--fragment-retries", "10", "--abort-on-unavailable-fragments",
         "--concurrent-fragments", str(cfg["concurrent_fragments"]),
         "-f", QUALITY_PRESETS.get(quality, QUALITY_PRESETS["original"]),
         "-o", str(root / template),
@@ -1392,37 +1421,35 @@ def last_error_line(output: str) -> str:
     return lines[-1][:500] if lines else ""
 
 
-def find_existing_file(cfg: dict, video_id: str) -> "str | None":
+def archive_media(root: Path, pattern: str = "*"):
+    for path in root.rglob(pattern):
+        if (path.suffix.lower() in MEDIA_EXTS
+                and not any(part.startswith(STAGING_PREFIX) or part == ".upgrade"
+                            for part in path.relative_to(root).parts[:-1])
+                and media_size(path)):
+            yield path
+
+
+def find_existing_file(cfg: dict, video_id: str) -> "Path | None":
     root = download_root(cfg)
-    if not root.exists():
-        return None
-    for path in root.rglob(f"*[[]{video_id}[]]*"):
-        if path.suffix.lower() in MEDIA_EXTS and path.is_file():
-            return str(path)
-    return None
+    return next((path for path in archive_media(root, f"*[[]{video_id}[]]*")
+                 if video_id_from_name(path.name) == video_id), None)
 
 
-def discard_file(path: "str | None") -> None:
-    """Remove a file this run just downloaded and then rejected.
-
-    Only ever called on a path produced by the attempt being discarded, and its
-    sidecars (subtitles, thumbnail, metadata) go with it.
-    """
-    if not path:
-        return
+def discard_file(target: Path, keep: "list[Path]") -> None:
+    """Remove superseded media and its sidecars after publishing a replacement."""
     try:
-        target = Path(path)
-        if not target.exists():
-            return
-        stem = target.with_suffix("").name
-        # Sidecars are always "<stem>.<something>" (.webp, .info.json, .en.vtt).
-        # Matching "<stem>*" instead would also sweep up a different video whose
-        # title merely begins with this one's full name.
-        for sibling in target.parent.glob(f"{glob_escape(stem)}.*"):
-            if sibling.is_file():
+        if target.is_file():
+            target.unlink()
+        vid = video_id_from_name(target.name)
+        kept_names = {unicodedata.normalize("NFC", p.name).casefold() for p in keep}
+        for sibling in target.parent.glob(f"{glob_escape(target.stem)}.*"):
+            if (sibling.suffix.lower() in SIDECAR_EXTS and sibling.is_file()
+                    and video_id_from_name(sibling.name) == vid
+                    and unicodedata.normalize("NFC", sibling.name).casefold() not in kept_names):
                 sibling.unlink(missing_ok=True)
     except OSError as exc:
-        log(f"  could not clean up {path}: {exc}", err=True)
+        log(f"  could not clean up {target}: {exc}", err=True)
 
 
 def glob_escape(text: str) -> str:
@@ -1442,7 +1469,7 @@ def client_chain(cfg: dict) -> "list[str]":
 
 def download_video(cfg: dict, video_id: str, quality: str, container: str,
                    show_progress: bool = True, meta: "dict | None" = None,
-                   folder: "str | None" = None) -> dict:
+                   folder: "str | None" = None, staging: "Path | None" = None) -> dict:
     """Download one video, falling back through player clients as needed.
 
     YouTube blocks clients unpredictably and per-video, so a single 403 is not
@@ -1452,12 +1479,9 @@ def download_video(cfg: dict, video_id: str, quality: str, container: str,
     chain = client_chain(cfg)
     result = {"status": "failed", "error": "no player client configured"}
     target = int(quality) if quality.isdigit() else 0
-    idx = 0
-
-    while idx < len(chain):
-        client = chain[idx]
+    for idx, client in enumerate(chain):
         result = attempt_download(cfg, video_id, quality, container, client,
-                                  show_progress, meta, folder)
+                                  show_progress, meta, folder, staging=staging)
 
         if result["status"] == "done":
             got = result.get("height") or 0
@@ -1467,34 +1491,14 @@ def download_video(cfg: dict, video_id: str, quality: str, container: str,
                     log(f"  succeeded with player client '{client or 'default'}'{where}")
                 return result
 
-            # This client is reachable but only serves a low format. Before
-            # accepting it, ask the remaining clients what they can actually
-            # offer - a metadata check, so nothing is transferred twice unless
-            # a better source genuinely exists.
-            better = client_offering(cfg, video_id, quality, chain[idx + 1:], target)
-            if better is None:
-                # Keep it rather than have nothing - often the full-quality
-                # client was only briefly blocked. Marked so later runs replace
-                # it once a better copy has actually been downloaded.
-                log(f"  {got}p was the best any client offered (wanted {target}p) - "
-                    f"keeping it and will try to upgrade later.", err=True)
-                return dict(result, short=True)
-
-            log(f"  '{client or 'default'}' only offered {got}p; "
-                f"'{better or 'default'}' has {target}p - fetching that instead")
-            # Discard this copy and its archive entry, or yt-dlp would refuse
-            # to fetch the same video again.
-            discard_file(result.get("filepath"))
-            archive_remove([video_id])
-            idx = chain.index(better)
-            continue
+            log(f"  downloaded {got}p (wanted {target}p); will check for an upgrade", err=True)
+            return dict(result, short=True)
 
         if not result.get("client_issue"):
             return result
         if idx + 1 < len(chain):
             log(f"  '{client or 'default'}' failed ({result['error'][:90]}) "
                 f"- trying '{chain[idx + 1] or 'default'}'")
-        idx += 1
 
     return result
 
@@ -1538,7 +1542,9 @@ def attempt_download(cfg: dict, video_id: str, quality: str, container: str,
                      staging: "Path | None" = None) -> dict:
     """One attempt with a specific player client. Streams output so progress is live."""
     printfile = DATA_DIR / f".lastpath.{os.getpid()}"
+    heightfile = Path(str(printfile) + ".height")
     printfile.unlink(missing_ok=True)
+    heightfile.unlink(missing_ok=True)
     cmd = build_ytdlp_cmd(cfg, video_id, printfile, quality, container, client, folder,
                           staging)
     bar = ProgressBar(enabled=show_progress, meta=meta)
@@ -1607,15 +1613,12 @@ def attempt_download(cfg: dict, video_id: str, quality: str, container: str,
         # (archive hit or file on disk), or a --match-filter rejected it.
         # These must not be conflated - the first is success, the second is not.
         if "recorded in the archive" in low or "has already been downloaded" in low:
-            existing = find_existing_file(cfg, video_id)
-            size = 0
-            if existing:
-                try:
-                    size = Path(existing).stat().st_size
-                except OSError:
-                    pass
-            return {"status": "done", "filepath": existing, "filesize": size,
-                    "already": True}
+            existing = (media_by_id(staging).get(video_id) if staging
+                        else find_existing_file(cfg, video_id))
+            size = media_size(existing) if existing else 0
+            if not size:
+                return {"status": "missing", "error": "Download record exists, but the media file is missing or empty"}
+            return {"status": "done", "filepath": str(existing), "filesize": size, "already": True}
         if "does not pass filter" in low:
             return {"status": "skipped", "error": "excluded by duration filter"}
         return {"status": "skipped", "error": "nothing downloaded"}
@@ -1625,14 +1628,9 @@ def attempt_download(cfg: dict, video_id: str, quality: str, container: str,
         if Path(p).suffix.lower() in MEDIA_EXTS:
             media = p
     media = media or paths[-1]
-    size = 0
-    try:
-        size = Path(media).stat().st_size
-    except OSError:
-        pass
+    size = media_size(Path(media))
 
     height = 0
-    heightfile = Path(str(printfile) + ".height")
     if heightfile.exists():
         for line in heightfile.read_text(encoding="utf-8").splitlines():
             try:
@@ -1641,6 +1639,8 @@ def attempt_download(cfg: dict, video_id: str, quality: str, container: str,
                 continue
         heightfile.unlink(missing_ok=True)
 
+    if not size:
+        return {"status": "missing", "error": "yt-dlp reported success, but the media file is missing or empty"}
     return {"status": "done", "filepath": media, "filesize": size, "height": height}
 
 
@@ -1807,7 +1807,83 @@ def cmd_update_ytdlp(args) -> None:
         lock.release()
 
 
-UPGRADE_DIR = DATA_DIR / ".upgrade"
+def replace_archived_video(conn, cfg: dict, v, show_progress: bool, meta: dict,
+                           *, client: "str | None" = None) -> dict:
+    folder = v["source_folder"] or v["source_title"]
+    dest = source_dir(cfg, folder)
+    old = Path(v["filepath"]) if v["filepath"] else None
+    published = []
+    recorded = False
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=STAGING_PREFIX, dir=dest, ignore_cleanup_errors=True) as tmp:
+            staging = Path(tmp)
+            if client is None:
+                result = download_video(cfg, v["id"], v["quality"], v["container"],
+                                        show_progress, meta, staging=staging)
+            else:
+                result = attempt_download(cfg, v["id"], v["quality"], v["container"],
+                                          client, show_progress, meta, staging=staging)
+            if result["status"] != "done":
+                return result
+
+            got = result.get("height") or 0
+            old_height = v["height"] or 0
+            if client is not None and got <= old_height:
+                return {"status": "skipped", "error": f"replacement only offers {got}p"}
+            if result.get("short") and got < old_height and old and media_size(old):
+                return {"status": "failed", "error": f"replacement only offers {got}p"}
+
+            media = Path(result.get("filepath") or "")
+            size = media_size(media) if media.parent == staging and not media.is_symlink() else 0
+            if not size:
+                raise OSError("replacement media is missing, empty, or outside staging")
+            sidecars = [p for p in staging.glob(f"{glob_escape(media.stem)}.*")
+                        if p.suffix.lower() in SIDECAR_EXTS and p.is_file() and not p.is_symlink()]
+            # A distinct stem keeps the old video and its sidecars intact until commit.
+            stem = media.stem
+            if ((old and unicodedata.normalize("NFC", old.stem).casefold()
+                 == unicodedata.normalize("NFC", stem).casefold())
+                    or any(os.path.lexists(dest / p.name) for p in [*sidecars, media])):
+                stem += f" ({staging.name.removeprefix(STAGING_PREFIX)})"
+            for item in [*sidecars, media]:
+                target = dest / (stem + item.name[len(media.stem):])
+                if os.path.lexists(target):
+                    raise OSError(f"replacement would overwrite {target.name}")
+                item.rename(target)
+                published.append(target)
+
+            result = dict(result, filepath=str(published[-1]), filesize=size)
+            target_height = int(v["quality"]) if v["quality"].isdigit() else 0
+            short = bool(target_height and got and got < target_height * 0.9)
+            with conn:
+                updated = conn.execute(
+                    "UPDATE videos SET filepath=?, filesize=?, height=?, needs_upgrade=?, "
+                    "downloaded_at=?, replace_pending=0, attempts=0, last_error=NULL "
+                    "WHERE id=? AND source_id=? AND status='done' AND filepath IS ?",
+                    (result["filepath"], size, got or None, int(short), now(),
+                     v["id"], v["source_id"], v["filepath"]))
+                if updated.rowcount != 1:
+                    raise OSError("archive entry changed while downloading its replacement")
+                if not manifest_record(cfg, folder, {"id": v["source_id"], "kind": v["source_kind"],
+                                       "title": v["source_title"], "url": v["source_url"],
+                                       "quality": v["quality"]},
+                                       v["id"], v["title"] or v["id"], result):
+                    raise OSError(f"could not record replacement in {MANIFEST_NAME}")
+                recorded = True
+
+            if old and old.parent.resolve() == dest.resolve() and not old.is_symlink():
+                discard_file(old, published)
+            return result
+    except OSError as exc:
+        return {"status": "failed", "error": str(exc)}
+    finally:
+        if not recorded:
+            for path in reversed(published):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    log(f"  could not clean up unpublished replacement {path}: {exc}", err=True)
 
 
 def upgrade_short_copies(conn, cfg: dict, budget: int, show_progress: bool = True) -> int:
@@ -1823,8 +1899,9 @@ def upgrade_short_copies(conn, cfg: dict, budget: int, show_progress: bool = Tru
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
     rows = conn.execute(
         "SELECT v.*, s.quality, s.container, s.folder AS source_folder, "
-        "s.title AS source_title FROM videos v JOIN sources s ON s.id = v.source_id "
-        "WHERE v.status='done' AND v.needs_upgrade=1 AND s.enabled=1 "
+        "s.title AS source_title, s.kind AS source_kind, s.url AS source_url "
+        "FROM videos v JOIN sources s ON s.id = v.source_id "
+        "WHERE v.status='done' AND v.needs_upgrade=1 AND v.replace_pending=0 AND s.enabled=1 "
         "AND (v.upgrade_checked IS NULL OR v.upgrade_checked < ?) "
         "ORDER BY v.upgrade_checked IS NOT NULL, v.upgrade_checked LIMIT ?",
         (cutoff, budget)).fetchall()
@@ -1845,48 +1922,18 @@ def upgrade_short_copies(conn, cfg: dict, budget: int, show_progress: bool = Tru
         if client is None:
             continue
 
-        staging = UPGRADE_DIR / v["id"]
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.mkdir(parents=True, exist_ok=True)
-        try:
-            log(f"upgrading {(v['title'] or v['id'])[:60]} from {old_height}p")
-            res = attempt_download(cfg, v["id"], quality, v["container"], client,
-                                   show_progress, {"video_id": v["id"],
-                                                   "title": v["title"] or v["id"],
-                                                   "source": v["source_title"],
-                                                   "quality": quality},
-                                   staging=staging)
-            got = res.get("height") or 0
-            if res.get("status") != "done" or not res.get("filepath") or got <= old_height:
-                log(f"  no better copy this time ({res.get('error') or f'{got}p'}); "
-                    f"keeping the {old_height}p one")
-                continue
-
-            # The new copy is complete: only now remove the old one and its
-            # sidecars, then move the new files into the archive folder.
-            dest = source_dir(cfg, v["source_folder"] or v["source_title"])
-            dest.mkdir(parents=True, exist_ok=True)
-            if v["filepath"]:
-                discard_file(v["filepath"])
-            for item in staging.iterdir():
-                shutil.move(str(item), str(dest / item.name))
-            new_path = dest / Path(res["filepath"]).name
-            conn.execute(
-                "UPDATE videos SET filepath=?, filesize=?, height=?, needs_upgrade=?, "
-                "downloaded_at=? WHERE id=?",
-                (str(new_path), new_path.stat().st_size, got,
-                 int(got < target * 0.9), now(), v["id"]))
-            conn.commit()
+        log(f"upgrading {(v['title'] or v['id'])[:60]} from {old_height}p")
+        res = replace_archived_video(conn, cfg, v, show_progress,
+                                     {"video_id": v["id"], "title": v["title"] or v["id"],
+                                      "source": v["source_title"], "quality": quality}, client=client)
+        if res["status"] == "stopped":
+            break
+        if res["status"] == "done":
             archive_add([v["id"]])
-            manifest_record(cfg, v["source_folder"] or v["source_title"],
-                            {"id": v["source_id"], "kind": "", "title": v["source_title"],
-                             "url": "", "quality": quality},
-                            v["id"], v["title"] or v["id"],
-                            dict(res, filepath=str(new_path)))
-            log(f"  upgraded {old_height}p -> {got}p, removed the old copy")
+            log(f"  upgraded {old_height}p -> {res['height']}p")
             upgraded += 1
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+        else:
+            log(f"  upgrade did not replace the archived copy: {res.get('error')}")
     return upgraded
 
 
@@ -1952,7 +1999,7 @@ def cmd_run(args) -> None:
             return
 
         # 1. refresh every source
-        found = 0
+        found = checked = 0
         for n, src in enumerate(sources):
             if STOP_PATH.exists():
                 break
@@ -1977,8 +2024,12 @@ def cmd_run(args) -> None:
                                  (now(), src["id"]))
                 else:
                     title, entries = fetch_channel_feed(src["id"])
-            except (urllib.error.HTTPError, urllib.error.URLError, ET.ParseError,
-                    OSError, subprocess.SubprocessError) as exc:
+            except (ValueError, ET.ParseError, OSError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, SourceCheckError):
+                    entries = exc.entries[:src["limit_n"]] if src["limit_n"] else exc.entries
+                    found += record_videos(conn, src["id"], entries, "pending")
+                conn.execute("UPDATE sources SET check_error=? WHERE id=?", (str(exc), src["id"]))
+                conn.commit()
                 log(f"could not refresh {src['title']}: {exc}", err=True)
                 continue
 
@@ -1989,15 +2040,16 @@ def cmd_run(args) -> None:
                 entries = entries[: src["limit_n"]]
 
             new = record_videos(conn, src["id"], entries, "pending")
-            conn.execute("UPDATE sources SET last_check=?, title=COALESCE(?, title) "
+            conn.execute("UPDATE sources SET last_check=?, check_error=NULL, title=COALESCE(?, title) "
                          "WHERE id=?", (now(), title, src["id"]))
             conn.commit()
+            checked += 1
             found += new
             if new:
                 log(f"{new} new in {title or src['title']}"
                     f"{' (full scan)' if deep else ''}")
 
-        log(f"checked {len(sources)} source(s), {found} new video(s)")
+        log(f"checked {checked} source(s) successfully, {found} new video(s)")
 
         # 2. work the queue, oldest first, using each source's own settings
         limit = args.limit if args.limit is not None else cfg["max_downloads_per_run"]
@@ -2006,9 +2058,9 @@ def cmd_run(args) -> None:
         # should try again. Videos that can never succeed are marked 'dead'
         # instead and stay out. max_attempts of 0 means keep trying forever.
         sql = ("SELECT v.*, s.quality, s.container, s.title AS source_title, "
-               "s.folder AS source_folder "
+               "s.folder AS source_folder, s.kind AS source_kind, s.url AS source_url "
                "FROM videos v JOIN sources s ON s.id = v.source_id "
-               "WHERE v.status IN ('pending','deferred','failed') "
+               "WHERE (v.status IN ('pending','deferred','failed') OR v.replace_pending=1) "
                "AND (? = 0 OR v.attempts < ?) AND s.enabled = 1 "
                "ORDER BY v.status='failed', "        # fresh work before retries
                "v.published IS NULL, v.published ASC, v.position ASC, v.rowid ASC")
@@ -2039,9 +2091,12 @@ def cmd_run(args) -> None:
             meta = {"video_id": v["id"], "title": v["title"] or v["id"],
                     "source": v["source_title"], "index": i + 1,
                     "queue_len": len(queue), "quality": v["quality"]}
-            res = download_video(cfg, v["id"], v["quality"], v["container"],
-                                 show_progress=not args.no_progress, meta=meta,
-                                 folder=v["source_folder"] or v["source_title"])
+            if v["replace_pending"]:
+                res = replace_archived_video(conn, cfg, v, not args.no_progress, meta)
+            else:
+                res = download_video(cfg, v["id"], v["quality"], v["container"],
+                                     show_progress=not args.no_progress, meta=meta,
+                                     folder=v["source_folder"] or v["source_title"])
             status = res["status"]
 
             if status == "stopped":
@@ -2049,7 +2104,18 @@ def cmd_run(args) -> None:
                 break
 
             streak = streak + 1 if status == "failed" else 0
-            if status == "done":
+            if v["replace_pending"]:
+                if status == "done":
+                    archive_add([v["id"]])
+                    downloaded += 1
+                    total_bytes += res["filesize"]
+                    log(f"  replaced archived copy -> {res['filepath']}")
+                else:
+                    conn.execute("UPDATE videos SET attempts=attempts+?, last_error=? WHERE id=?",
+                                 (int(status != "deferred"), res.get("error"), v["id"]))
+                    failed += int(status != "deferred")
+                    log(f"  replacement failed: {res.get('error')}", err=True)
+            elif status == "done":
                 conn.execute(
                     "UPDATE videos SET status='done', filepath=?, filesize=?, "
                     "downloaded_at=?, last_error=NULL, height=?, needs_upgrade=? WHERE id=?",
@@ -2057,8 +2123,8 @@ def cmd_run(args) -> None:
                      res.get("height") or None, int(bool(res.get("short"))), v["id"]))
                 archive_add([v["id"]])
                 manifest_record(cfg, v["source_folder"] or v["source_title"],
-                                {"id": v["source_id"], "kind": "",
-                                 "title": v["source_title"], "url": "",
+                                {"id": v["source_id"], "kind": v["source_kind"],
+                                 "title": v["source_title"], "url": v["source_url"],
                                  "quality": v["quality"]},
                                 v["id"], v["title"] or v["id"], res)
                 if res.get("already"):
@@ -2076,6 +2142,11 @@ def cmd_run(args) -> None:
                              (res.get("error"), v["id"]))
                 deferred += 1
                 log("  not out yet - will retry next run")
+            elif status == "missing":
+                conn.execute("UPDATE videos SET status='missing', last_error=? WHERE id=?",
+                             (res["error"], v["id"]))
+                failed += 1
+                log(f"  {res['error']}; run scan or retry this video", err=True)
             else:
                 attempts = v["attempts"] + 1
                 if res.get("permanent"):
@@ -2126,7 +2197,7 @@ def cmd_run(args) -> None:
 
         remaining = conn.execute(
             "SELECT COUNT(*) c FROM videos v JOIN sources s ON s.id=v.source_id "
-            "WHERE v.status IN ('pending','deferred','failed') "
+            "WHERE (v.status IN ('pending','deferred','failed') OR v.replace_pending=1) "
             "AND (? = 0 OR v.attempts < ?) AND s.enabled=1",
             (cfg["max_attempts"], cfg["max_attempts"])).fetchone()["c"]
         log(f"done: {downloaded} downloaded ({human(total_bytes)}), {failed} failed, "
@@ -2165,9 +2236,11 @@ def cmd_status(args) -> None:
     print(f"Tracking        : {nsrc['c']} source(s) "
           f"({nsrc['p'] or 0} playlist, {nsrc['c'] - (nsrc['p'] or 0)} channel)")
     print(f"Archived        : {counts.get('done', 0)} videos, {human(size)}")
+    replacing = conn.execute("SELECT COUNT(*) FROM videos WHERE replace_pending=1").fetchone()[0]
     print(f"Queued          : {counts.get('pending', 0)} pending, "
-          f"{counts.get('deferred', 0)} awaiting release")
+          f"{counts.get('deferred', 0)} awaiting release, {replacing} awaiting replacement")
     print(f"Failed          : {counts.get('failed', 0)} (will retry)")
+    print(f"Missing         : {counts.get('missing', 0)}")
     print(f"Unavailable     : {counts.get('dead', 0)} (deleted/private)")
     print(f"Download dir    : {download_root(cfg)}")
     print(f"Last run        : {last['finished_at'] if last else 'never'}")
@@ -2188,7 +2261,8 @@ def cmd_status(args) -> None:
 
     if args.failures:
         rows = conn.execute(
-            "SELECT id, title, attempts, last_error FROM videos WHERE status='failed' "
+            "SELECT id, title, attempts, last_error FROM videos "
+            "WHERE status IN ('failed','missing') OR (replace_pending=1 AND last_error IS NOT NULL) "
             "ORDER BY rowid DESC LIMIT 25").fetchall()
         if rows:
             print("\nRecent failures:")
@@ -2197,26 +2271,33 @@ def cmd_status(args) -> None:
                 print(f"      attempts={r['attempts']}  {r['last_error']}")
 
 
-def cmd_retry(args) -> None:
-    conn = db()
-    if args.video_ids:
-        marks = ",".join("?" * len(args.video_ids))
-        rows = conn.execute(f"SELECT id FROM videos WHERE id IN ({marks})",
-                            args.video_ids).fetchall()
-        cur = conn.execute(f"UPDATE videos SET status='pending', attempts=0, "
-                           f"last_error=NULL WHERE id IN ({marks})", args.video_ids)
+def retry_videos(conn, video_ids, *, include_dead: bool = False) -> int:
+    if video_ids:
+        marks = ",".join("?" * len(video_ids))
+        where = f"id IN ({marks}) AND (status!='done' OR replace_pending=1)"
     else:
-        # 'dead' videos (deleted, private, terminated) are only revived when
-        # asked for explicitly, since retrying them cannot normally help.
-        statuses = "('failed','dead')" if args.include_dead else "('failed')"
-        rows = conn.execute(
-            f"SELECT id FROM videos WHERE status IN {statuses}").fetchall()
-        cur = conn.execute(
-            f"UPDATE videos SET status='pending', attempts=0, last_error=NULL "
-            f"WHERE status IN {statuses}")
-    conn.commit()
-    archive_remove([r["id"] for r in rows])   # or yt-dlp would refuse
-    log(f"requeued {cur.rowcount} video(s)")
+        statuses = "('failed','missing','dead')" if include_dead else "('failed','missing')"
+        where = f"status IN {statuses} OR (replace_pending=1 AND last_error IS NOT NULL)"
+    lock = acquire_lock()
+    if lock is None:
+        raise RuntimeError("Wait for the current archive run or scan to finish before retrying.")
+    try:
+        with conn:
+            rows = conn.execute(f"SELECT id, status FROM videos WHERE {where}", video_ids).fetchall()
+            archive_remove([r["id"] for r in rows if r["status"] != "done"])
+            return conn.execute(f"UPDATE videos SET status=CASE WHEN status='done' THEN 'done' "
+                                f"ELSE 'pending' END, attempts=0, last_error=NULL WHERE {where}", video_ids).rowcount
+    finally:
+        lock.release()
+
+
+def cmd_retry(args) -> None:
+    with closing(db()) as conn:
+        try:
+            queued = retry_videos(conn, args.video_ids, include_dead=args.include_dead)
+        except RuntimeError as exc:
+            die(str(exc))
+    log(f"requeued {queued} video(s)")
 
 
 def cmd_scan(args) -> None:
@@ -2227,43 +2308,66 @@ def cmd_scan(args) -> None:
     """
     cfg = load_config()
     root = download_root(cfg)
-    if not root.exists():
-        die(f"download dir does not exist: {root}")
+    if not root.is_dir():
+        die(f"download directory is unavailable: {root}")
+    try:
+        with os.scandir(root) as entries:
+            next(entries, None)
+    except OSError as exc:
+        die(f"cannot scan {root}: {exc}")
+    lock = acquire_lock()
+    if lock is None:
+        die("another archive run or scan is already in progress")
+    try:
+        with closing(db()) as conn:
+            scan_archive(conn, cfg, root)
+    finally:
+        lock.release()
 
+
+def scan_archive(conn, cfg: dict, root: Path) -> None:
     found = {}
-    for path in root.rglob("*"):
-        if path.is_file() and path.suffix.lower() in MEDIA_EXTS:
-            vid = video_id_from_name(path.name)
-            if vid:
-                found[vid] = path
+    for path in archive_media(root):
+        vid = video_id_from_name(path.name)
+        if vid:
+            found.setdefault(vid, path)
+    known = {r["id"]: r for r in conn.execute("SELECT id, status, filepath FROM videos")}
+    for vid, row in known.items():
+        if row["status"] != "done":
+            continue
+        path = Path(row["filepath"]) if row["filepath"] else None
+        if path and path.is_relative_to(root) and media_size(path):
+            found[vid] = path
 
-    if not found:
-        log(f"no archived videos found under {root}")
-        return
-
-    conn = db()
-    adopted = 0
+    adopted = missing = 0
+    verified = []
     for vid, path in found.items():
-        try:
-            size = path.stat().st_size
-        except OSError:
-            size = 0
-        row = conn.execute("SELECT status FROM videos WHERE id=?", (vid,)).fetchone()
+        size = media_size(path)
+        if not size:
+            continue
+        verified.append(vid)
+        row = known.get(vid)
         if row is None:
             conn.execute(
                 "INSERT INTO videos (id, source_id, title, status, first_seen, "
                 "filepath, filesize, downloaded_at) VALUES (?,?,?,'done',?,?,?,?)",
                 (vid, "", path.stem, now(), str(path), size, now()))
             adopted += 1
-        elif row["status"] != "done":
+        elif row["status"] != "done" or row["filepath"] != str(path):
             conn.execute("UPDATE videos SET status='done', filepath=?, filesize=?, "
-                         "downloaded_at=COALESCE(downloaded_at,?) WHERE id=?",
+                         "downloaded_at=COALESCE(downloaded_at,?), last_error=NULL WHERE id=?",
                          (str(path), size, now(), vid))
             adopted += 1
+    seen = set(verified)
+    for vid, row in known.items():
+        if row["status"] == "done" and vid not in seen:
+            conn.execute("UPDATE videos SET status='missing', replace_pending=0, "
+                         "last_error='Archived media is missing or empty' WHERE id=?", (vid,))
+            missing += 1
     conn.commit()
-    added = archive_add(found.keys())
-    log(f"scanned {root}: {len(found)} file(s) on disk, {adopted} newly marked "
-        f"archived, {added} added to {ARCHIVE_PATH.name}")
+    added = archive_add(verified)
+    log(f"scanned {root}: {len(verified)} file(s) on disk, {adopted} adopted or relocated, "
+        f"{missing} missing or empty, {added} added to {ARCHIVE_PATH.name}")
 
     written = 0
     for src in conn.execute("SELECT * FROM sources").fetchall():
@@ -2283,6 +2387,7 @@ def rebuild_manifest(conn, cfg: dict, source) -> bool:
     rows = conn.execute(
         "SELECT id, title, filepath, filesize, downloaded_at FROM videos "
         "WHERE source_id=? AND status='done'", (source["id"],)).fetchall()
+    rows = [r for r in rows if r["filepath"] and Path(r["filepath"]).parent == path.parent]
     if not rows:
         return False
 
@@ -2519,14 +2624,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("stop", help="halt the run in progress")
     sp.set_defaults(func=cmd_stop)
 
-    sn = sub.add_parser("scan", help="adopt videos already on disk")
+    sn = sub.add_parser("scan", help="adopt or relocate videos on disk and report missing files")
     sn.set_defaults(func=cmd_scan)
 
     st = sub.add_parser("status", help="show archive statistics")
     st.add_argument("--failures", action="store_true")
     st.set_defaults(func=cmd_status)
 
-    rt = sub.add_parser("retry", help="requeue failed downloads")
+    rt = sub.add_parser("retry", help="requeue failed downloads and missing files")
     rt.add_argument("video_ids", nargs="*")
     rt.add_argument("--include-dead", action="store_true",
                     help="also retry videos marked unavailable (deleted/private)")

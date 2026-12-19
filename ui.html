@@ -539,8 +539,11 @@ function renderSources() {
         <div class="nm">${esc(s.title || s.id)}
           <span class="tag ${s.kind === 'playlist' ? 'pl' : ''}">${esc(s.kind)}</span>
           ${s.failed ? `<span class="tag" style="color:var(--bad)">${s.failed} failed</span>` : ''}
+          ${s.missing ? `<span class="tag" style="color:var(--bad)">${s.missing} missing</span>` : ''}
         </div>
-        <div class="sub">${s.done} archived · ${s.pending} queued · ${human(s.bytes)}</div>
+        <div class="sub">${s.done} archived · ${s.pending} queued · ${human(s.bytes)}${s.replacing ? ` · ${s.replacing} awaiting replacement` : ''}</div>
+        ${s.kind !== 'videos' ? `<div class="sub">Last successful check · ${s.last_check ? esc(new Date(s.last_check).toLocaleString()) : 'Never'}</div>` : ''}
+        ${s.check_error ? `<div class="sub" style="color:var(--bad)">Check failed · ${esc(s.check_error)}</div>` : ''}
         <div class="bar"><i style="width:${pct}%"></i></div>
       </div>
       <div class="ctl">
@@ -549,6 +552,7 @@ function renderSources() {
           ${containerOptions(s.quality, s.container)}</select>
         <button class="btn sm" onclick="updateSource('${s.id}', {enabled:${s.enabled ? 0 : 1}})">
           ${s.enabled ? 'Pause' : 'Resume'}</button>
+        ${s.done ? `<button class="btn sm" onclick="redownloadSource('${s.id}')">Re-download</button>` : ''}
         <button class="btn sm danger" onclick="removeSource('${s.id}', '${esc((s.title || '').replace(/'/g, ''))}')">Remove</button>
       </div>
     </div>`;
@@ -558,14 +562,14 @@ function renderSources() {
 function renderQueue() {
   if (!STATE.queue.length) {
     return `<div class="empty"><div class="big">✓</div><h3>Queue is empty</h3>
-      <p>Everything tracked has been archived.</p></div>`;
+      <p>No downloads are currently queued.</p></div>`;
   }
   return `<div class="list">` + STATE.queue.map(v => `
     <div class="item">
       <div class="n"><div>${esc(v.title || v.id)}</div>
         <small>${esc(v.source_title || '')} · ${esc(v.quality)}</small></div>
       <span class="pill ${v.status === 'deferred' ? 'defer' : 'wait'}">
-        ${v.status === 'deferred' ? 'not out yet' : 'queued'}</span>
+        ${v.status === 'deferred' ? 'not out yet' : v.status === 'replacing' ? 'replacement queued' : 'queued'}</span>
     </div>`).join('') + `</div>`;
 }
 
@@ -579,8 +583,8 @@ function renderFailed() {
     <div class="item">
       <div class="n"><div>${esc(v.title || v.id)}</div>
         <small>${esc(v.source_title || '')} · ${esc(v.last_error || '')}</small></div>
-      <span class="pill ${v.status === 'dead' ? 'bad' : 'defer'}">
-        ${v.status === 'dead' ? 'unavailable' : `${v.attempts} tries · retrying`}</span>
+      <span class="pill ${['dead', 'missing'].includes(v.status) ? 'bad' : 'defer'}">
+        ${{dead: 'unavailable', missing: 'missing on disk', replacing: 'replacement failed'}[v.status] || `${v.attempts} tries`}</span>
       <button class="btn sm" onclick="retryOne('${v.id}')">Retry now</button>
     </div>`).join('') + `</div>`;
 }
@@ -690,6 +694,22 @@ function changeQuality(id, quality) {
   guard(async () => {
     await post('/api/source/update', { id, quality, container });
     toast('Applies to videos not yet downloaded. Use Re-download for existing ones.');
+  });
+}
+
+function redownloadSource(id) {
+  openModal(`
+    <h3>Re-download this source?</h3>
+    <div class="mbody">Existing copies stay in the archive until their replacements are saved.</div>
+    <div class="mfoot">
+      <button class="btn ghost" onclick="closeModal()">Cancel</button>
+      <button class="btn primary" id="ok">Queue replacements</button>
+    </div>`, () => {
+    $('#ok').onclick = () => guard(async () => {
+      const result = await post('/api/source/update', {id, redownload: true});
+      closeModal();
+      toast(`Requeued ${result.requeued} video(s)`);
+    });
   });
 }
 

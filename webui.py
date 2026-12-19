@@ -145,6 +145,8 @@ def build_state() -> dict:
         " (SELECT COUNT(*) FROM videos v WHERE v.source_id=s.id "
         "   AND v.status IN ('pending','deferred')) pending, "
         " (SELECT COUNT(*) FROM videos v WHERE v.source_id=s.id AND v.status='failed') failed, "
+        " (SELECT COUNT(*) FROM videos v WHERE v.source_id=s.id AND v.status='missing') missing, "
+        " (SELECT COUNT(*) FROM videos v WHERE v.source_id=s.id AND v.replace_pending=1) replacing, "
         " (SELECT COALESCE(SUM(filesize),0) FROM videos v WHERE v.source_id=s.id "
         "   AND v.status='done') bytes "
         "FROM sources s ORDER BY s.title COLLATE NOCASE"
@@ -157,18 +159,24 @@ def build_state() -> dict:
         "SELECT COALESCE(SUM(filesize),0) s FROM videos WHERE status='done'").fetchone()["s"]
 
     queue = [dict(r) for r in conn.execute(
-        "SELECT v.id, v.title, v.status, v.attempts, v.last_error, s.title source_title, "
+        "SELECT v.id, v.title, CASE WHEN v.replace_pending=1 THEN 'replacing' ELSE v.status END status, "
+        "v.attempts, v.last_error, s.title source_title, "
         "s.quality FROM videos v JOIN sources s ON s.id=v.source_id "
-        "WHERE v.status IN ('pending','deferred','failed') "
+        "WHERE (v.status IN ('pending','deferred','failed') OR v.replace_pending=1) "
         "AND (? = 0 OR v.attempts < ?) AND s.enabled=1 "
         "ORDER BY v.status='failed', "
         "v.published IS NULL, v.published ASC, v.position ASC, v.rowid ASC "
         "LIMIT 60", (cfg["max_attempts"], cfg["max_attempts"]))]
 
     failures = [dict(r) for r in conn.execute(
-        "SELECT v.id, v.title, v.attempts, v.last_error, v.status, s.title source_title "
+        "SELECT v.id, v.title, v.attempts, v.last_error, "
+        "CASE WHEN v.replace_pending=1 THEN 'replacing' ELSE v.status END status, s.title source_title "
         "FROM videos v LEFT JOIN sources s ON s.id=v.source_id "
-        "WHERE v.status IN ('failed','dead') ORDER BY v.rowid DESC LIMIT 40")]
+        "WHERE v.status IN ('failed','dead','missing') OR (v.replace_pending=1 AND v.last_error IS NOT NULL) "
+        "ORDER BY v.rowid DESC LIMIT 40")]
+    replacing = conn.execute("SELECT COUNT(*) FROM videos WHERE replace_pending=1").fetchone()[0]
+    replacement_failures = conn.execute("SELECT COUNT(*) FROM videos "
+                                        "WHERE replace_pending=1 AND last_error IS NOT NULL").fetchone()[0]
 
     last = conn.execute(
         "SELECT * FROM runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
@@ -189,8 +197,8 @@ def build_state() -> dict:
         "totals": {
             "archived": counts.get("done", 0),
             "bytes": total_bytes,
-            "pending": counts.get("pending", 0) + counts.get("deferred", 0),
-            "failed": counts.get("failed", 0),
+            "pending": counts.get("pending", 0) + counts.get("deferred", 0) + replacing,
+            "failed": counts.get("failed", 0) + counts.get("missing", 0) + replacement_failures,
             "free": free,
         },
         "progress": ya.read_progress(),
@@ -428,15 +436,16 @@ class Handler(BaseHTTPRequestHandler):
             quality = data.get("quality") or row["quality"]
             container = data.get("container") or row["container"]
             enabled = int(data.get("enabled", row["enabled"]))
-            conn.execute("UPDATE sources SET quality=?, container=?, enabled=? WHERE id=?",
-                         (quality, container, enabled, sid))
-            conn.commit()
-            if data.get("redownload"):
-                queued, removed, freed = ya.requeue_source(conn, sid)
-                ya.log(f"[ui] {row['title']}: deleted {removed} file(s) "
-                       f"({ya.human(freed)}), requeued {queued} at "
-                       f"{quality}/{container}")
-            self._json({"ok": True})
+            redownload = bool(data.get("redownload"))
+            try:
+                queued = ya.update_source_settings(conn, sid, quality, container, enabled,
+                                                   redownload=redownload)
+            except RuntimeError as exc:
+                self._json({"error": str(exc)}, 409)
+                return
+            if redownload:
+                ya.log(f"[ui] {row['title']}: queued {queued} video(s) for replacement at {quality}/{container}")
+            self._json({"ok": True, "requeued": queued})
             return
 
         if path == "/api/source/remove":
@@ -465,18 +474,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/retry":
             conn = ya.db()
             vid = data.get("id")
-            if vid:
-                rows = [vid]
-                conn.execute("UPDATE videos SET status='pending', attempts=0, "
-                             "last_error=NULL WHERE id=?", (vid,))
-            else:
-                rows = [r["id"] for r in
-                        conn.execute("SELECT id FROM videos WHERE status='failed'")]
-                conn.execute("UPDATE videos SET status='pending', attempts=0, "
-                             "last_error=NULL WHERE status='failed'")
-            conn.commit()
-            ya.archive_remove(rows)
-            self._json({"ok": True, "requeued": len(rows)})
+            try:
+                queued = ya.retry_videos(conn, [vid] if vid else [])
+            except RuntimeError as exc:
+                self._json({"error": str(exc)}, 409)
+                return
+            self._json({"ok": True, "requeued": queued})
             return
 
         if path == "/api/reveal":

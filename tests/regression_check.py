@@ -11,7 +11,9 @@ import shutil
 import sys
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -77,9 +79,8 @@ class UpgradeShortCopies(unittest.TestCase):
         return media
 
     def run_once(self, **patches):
-        from types import SimpleNamespace
         args = SimpleNamespace(dry_run=False, deep=False, limit=None, no_progress=True)
-        with mock.patch.object(ya, "enumerate_source", return_value=(None, [])), \
+        with mock.patch.object(ya, "enumerate_source", patches.get("listing", mock.Mock(return_value=(None, [])))), \
              mock.patch.object(ya, "update_ytdlp", return_value=False), \
              mock.patch.object(ya.shutil, "which", return_value="/fake/yt-dlp"), \
              mock.patch.object(ya.time, "sleep"), \
@@ -91,10 +92,10 @@ class UpgradeShortCopies(unittest.TestCase):
     def row(self, vid="aBcDeFgHiJk"):
         return self.conn.execute("SELECT * FROM videos WHERE id=?", (vid,)).fetchone()
 
-    def staged_download(self, height):
+    def staged_download(self, height, ext="mkv"):
         """Fake yt-dlp: writes a finished file where it was told to and reports it."""
         def attempt(cfg, video_id, quality, container, client, *a, staging=None, **k):
-            out = Path(staging) / f"Video [{video_id}].mkv"
+            out = Path(staging) / f"Video [{video_id}].{ext}"
             out.write_bytes(b"better copy")
             (Path(staging) / f"Video [{video_id}].en.vtt").write_bytes(b"new subs")
             return {"status": "done", "filepath": str(out), "filesize": 11, "height": height}
@@ -133,14 +134,17 @@ class UpgradeShortCopies(unittest.TestCase):
 
     def test_better_copy_replaces_the_short_one(self):
         old = self.low_copy()
+        unrelated = old.with_name(f"{old.stem}. Other [xBcDeFgHiJk].mkv")
+        unrelated.write_bytes(b"another archived video")
         self.run_once(offering=mock.Mock(return_value="android_vr"),
                       attempt=self.staged_download(720))
-        new = self.root / "S" / "Video [aBcDeFgHiJk].mkv"
-        self.assertTrue(new.exists())
-        self.assertFalse(old.exists())
-        self.assertEqual((self.root / "S" / "Video [aBcDeFgHiJk].en.vtt").read_bytes(), b"new subs")
         r = self.row()
-        self.assertEqual((r["filepath"], r["height"], r["needs_upgrade"]), (str(new), 720, 0))
+        new = Path(r["filepath"])
+        self.assertEqual(new.read_bytes(), b"better copy")
+        self.assertFalse(old.exists())
+        self.assertEqual(unrelated.read_bytes(), b"another archived video")
+        self.assertEqual(new.with_suffix(".en.vtt").read_bytes(), b"new subs")
+        self.assertEqual((r["height"], r["needs_upgrade"]), (720, 0))
 
     def test_short_copy_is_kept_when_no_better_version_is_reachable(self):
         old = self.low_copy()
@@ -175,6 +179,78 @@ class UpgradeShortCopies(unittest.TestCase):
         Path(ya.CONFIG_PATH).write_text('{"max_downloads_per_run": 3}')
         off, _ = self.run_once(offering=mock.Mock(return_value=None))
         self.assertEqual(off.call_count, 3)
+
+    def test_move_failure_keeps_last_good_copy_and_sidecars(self):
+        old = self.low_copy()
+        rename = Path.rename
+
+        def fail_media(path, target):
+            self.assertEqual(path.parent.parent, old.parent)
+            if path.suffix == ".mkv":
+                raise OSError("destination write failed")
+            return rename(path, target)
+
+        with mock.patch.object(Path, "rename", fail_media):
+            self.run_once(offering=mock.Mock(return_value="android_vr"),
+                          attempt=self.staged_download(720))
+        self.assertEqual(old.read_bytes(), b"360p copy")
+        self.assertEqual(old.with_suffix(".en.vtt").read_bytes(), b"subs")
+        self.assertEqual(set(old.parent.iterdir()), {old, old.with_suffix(".en.vtt")})
+        self.assertEqual((self.row()["status"], self.row()["filepath"]), ("done", str(old)))
+
+    def test_manual_replacement_keeps_old_copy_until_manifest_is_saved(self):
+        old = self.low_copy(flagged=False)
+        self.assertEqual(ya.update_source_settings(self.conn, "S", "720", "original", 1,
+                                                  redownload=True), 1)
+        self.assertEqual((self.row()["status"], self.row()["replace_pending"]), ("done", 1))
+        with mock.patch.object(ya, "manifest_record", return_value=False):
+            self.run_once(attempt=self.staged_download(720, ext="mp4"))
+        self.assertEqual(old.read_bytes(), b"360p copy")
+        self.assertEqual(old.with_suffix(".en.vtt").read_bytes(), b"subs")
+        self.assertEqual(self.row()["filepath"], str(old))
+        self.assertEqual(self.row()["replace_pending"], 1)
+        self.assertIn(ya.MANIFEST_NAME, self.row()["last_error"])
+        self.assertEqual(ya.retry_videos(self.conn, []), 1)
+        self.assertEqual(self.row()["status"], "done")
+
+        self.run_once(attempt=self.staged_download(720, ext="mp4"))
+        row = self.row()
+        new = Path(row["filepath"])
+        self.assertFalse(old.exists())
+        self.assertEqual(new.read_bytes(), b"better copy")
+        self.assertEqual(new.with_suffix(".en.vtt").read_bytes(), b"new subs")
+        self.assertEqual((row["status"], row["replace_pending"], row["attempts"]), ("done", 0, 0))
+        manifest = ya.read_manifest(new.parent / ya.MANIFEST_NAME)
+        self.assertEqual(manifest["videos"][row["id"]]["file"], new.name)
+
+    def test_empty_replacement_never_supersedes_old_media(self):
+        old = self.low_copy()
+
+        def empty_download(*args, staging, **kwargs):
+            path = staging / old.name
+            path.touch()
+            return {"status": "done", "height": 720, "filepath": str(path)}
+
+        self.run_once(offering=mock.Mock(return_value="android_vr"),
+                      attempt=mock.Mock(side_effect=empty_download))
+        self.assertEqual(old.read_bytes(), b"360p copy")
+        self.assertEqual(self.row()["filepath"], str(old))
+
+    def test_failed_source_check_keeps_last_success_and_accepts_partial_results(self):
+        previous = "2000-01-01T00:00:00+00:00"
+        self.conn.execute("UPDATE sources SET last_check=?, last_deep_scan=?", (previous, previous))
+        self.conn.commit()
+        entry = {"id": "aBcDeFgHiJk", "title": "Partial", "published": ""}
+        listing = mock.Mock(side_effect=ya.SourceCheckError("listing failed", [entry]))
+        self.run_once(listing=listing, attempt=mock.Mock(return_value={"status": "skipped"}))
+        row = self.conn.execute("SELECT * FROM sources WHERE id='S'").fetchone()
+        self.assertEqual((row["last_check"], row["last_deep_scan"], row["check_error"]),
+                         (previous, previous, "listing failed"))
+        self.assertEqual(self.row()["title"], "Partial")
+        self.run_once()
+        row = self.conn.execute("SELECT * FROM sources WHERE id='S'").fetchone()
+        self.assertGreater(row["last_check"], previous)
+        self.assertIsNone(row["check_error"])
 
 
 class SingleVideos(unittest.TestCase):
@@ -235,6 +311,50 @@ class SingleVideos(unittest.TestCase):
         (self.root / "A Video [aBcDeFgHiJk].mkv").write_bytes(b"x")
         res = self.add("https://youtu.be/aBcDeFgHiJk")
         self.assertEqual((res["queued"], res["adopted"]), (0, 1))
+
+    def test_stale_download_archive_is_missing_until_explicit_retry(self):
+        vid = "aBcDeFgHiJk"
+        self.add(f"https://youtu.be/{vid}")
+        ya.archive_add([vid])
+        proc = SimpleNamespace(stdout=StringIO("[download] Already recorded in the archive\n"),
+                               wait=lambda: None, returncode=0)
+        with mock.patch.object(ya.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(ya, "update_ytdlp"), \
+             mock.patch.object(ya.shutil, "which", return_value="fake-yt-dlp"):
+            ya.cmd_run(SimpleNamespace(dry_run=False, deep=False, limit=None, no_progress=True))
+        row = self.conn.execute("SELECT status, filepath FROM videos").fetchone()
+        self.assertEqual((row["status"], row["filepath"]), ("missing", None))
+        self.assertEqual(ya.retry_videos(self.conn, [vid]), 1)
+        self.assertNotIn(vid, ya.archive_ids())
+
+    def test_scan_repairs_moved_done_path_and_reports_missing_or_empty_files(self):
+        moved = "aBcDeFgHiJk"
+        missing = "xBcDeFgHiJk"
+        for vid in (moved, missing):
+            self.add(f"https://youtu.be/{vid}")
+            self.conn.execute("UPDATE videos SET status='done', filepath=? WHERE id=?",
+                              (str(self.root / "old" / f"Video [{vid}].mkv"), vid))
+        self.conn.commit()
+        new = self.root / f"Video [{moved}].mkv"
+        new.write_bytes(b"video")
+        (self.root / f"Video [{missing}].mkv").touch()
+        staging = self.root / (ya.STAGING_PREFIX + "abandoned")
+        staging.mkdir()
+        (staging / f"Video [{missing}].mkv").write_bytes(b"unfinished")
+        ya.cmd_scan(SimpleNamespace())
+        rows = {r["id"]: r for r in self.conn.execute("SELECT * FROM videos")}
+        self.assertEqual((rows[moved]["status"], rows[moved]["filepath"]), ("done", str(new)))
+        self.assertEqual(rows[missing]["status"], "missing")
+        self.assertEqual(ya.archive_ids(), {moved})
+
+    def test_downloader_listing_distinguishes_errors_from_empty_results(self):
+        proc = SimpleNamespace(stdout="", stderr="ERROR: listing failed", returncode=1)
+        with mock.patch.object(ya.shutil, "which", return_value="fake-yt-dlp"), \
+             mock.patch.object(ya.subprocess, "run", return_value=proc):
+            with self.assertRaisesRegex(ya.SourceCheckError, "listing failed"):
+                ya.enumerate_source(self.cfg, "playlist", "PLabcdefghijklmnop")
+            proc.stderr, proc.returncode = "", 0
+            self.assertEqual(ya.enumerate_source(self.cfg, "playlist", "PLabcdefghijklmnop"), (None, []))
 
 
 class Login(unittest.TestCase):
